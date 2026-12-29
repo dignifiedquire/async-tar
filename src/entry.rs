@@ -196,6 +196,15 @@ impl<R: Read + Unpin> Entry<R> {
         &self.fields.header
     }
 
+    /// Returns the size of this entry in bytes, including bytes already read.
+    ///
+    /// For [`Archive::entries`], this accounts for a local pax `size` override
+    /// and includes holes in GNU sparse files. [`Archive::entries_raw`] reports
+    /// the stored size from each header without interpreting extensions.
+    pub fn effective_size(&self) -> u64 {
+        self.fields.size
+    }
+
     /// Returns the starting position, in bytes, of the header of this entry in
     /// the archive.
     ///

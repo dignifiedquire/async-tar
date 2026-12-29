@@ -2,9 +2,10 @@
 
 use std::{
     array, fs as std_fs,
+    future::poll_fn,
     iter::repeat_n,
     path::{Path, PathBuf},
-    pin::Pin,
+    pin::{Pin, pin},
     str,
     task::{Context, Poll},
     time::{Duration, UNIX_EPOCH},
@@ -1030,7 +1031,9 @@ async fn reading_sparse() {
     let mut a = t!(entries.next().await.unwrap());
     let mut s = Vec::new();
     assert_eq!(&*a.header().path_bytes(), b"sparse_ext.txt");
+    assert!(a.effective_size() > t!(a.header().entry_size()));
     t!(a.read_to_end(&mut s).await);
+    assert_eq!(a.effective_size(), s.len() as u64);
     assert!(s[..0x1000].iter().all(|x| *x == 0));
     assert_eq!(&s[0x1000..0x1000 + 5], b"text\n");
     assert!(s[0x1000 + 5..0x3000].iter().all(|x| *x == 0));
@@ -1434,12 +1437,16 @@ async fn pax_size_does_not_leak_to_subsequent_entry() {
 
     let mut e1 = t!(entries.next().await.unwrap());
     assert_eq!(&*e1.path_bytes(), b"first.txt");
+    assert_eq!(t!(e1.header().size()), 0);
+    assert_eq!(e1.effective_size(), first_body.len() as u64);
     let mut b1 = Vec::new();
     t!(e1.read_to_end(&mut b1).await);
+    assert_eq!(e1.effective_size(), first_body.len() as u64);
     assert_eq!(b1, first_body, "first file read incorrectly");
 
     let mut e2 = t!(entries.next().await.unwrap());
     assert_eq!(&*e2.path_bytes(), b"second.txt");
+    assert_eq!(e2.effective_size(), second_body.len() as u64);
     let mut b2 = Vec::new();
     t!(e2.read_to_end(&mut b2).await);
     // If the buffered PAX size leaked, this is truncated to first_body.len().
@@ -1639,6 +1646,16 @@ async fn sparse_maps_over_their_limit_are_rejected() {
     let small = sparse_member(slots(), 2);
     let limited = ArchiveBuilder::new(&small[..]).set_max_gnu_sparse_map_size(BLOCK as u64);
     assert!(read_with(limited).await.is_err());
+
+    // Four slots in the header and 21 in each extension, including zero-length runs.
+    let limited = |entries, blocks| {
+        ArchiveBuilder::new(&small[..])
+            .set_max_sparse_entries(entries)
+            .set_max_sparse_continuation_blocks(blocks)
+    };
+    assert_eq!(t!(read_with(limited(46, 2)).await), 1);
+    assert!(read_with(limited(45, 2)).await.is_err());
+    assert!(read_with(limited(46, 1)).await.is_err());
 }
 
 #[cfg_attr(feature = "runtime-smol", macro_rules_attribute::apply(smol_macros::test!))]
@@ -1651,6 +1668,58 @@ async fn sparse_maps_with_an_entry_after_an_empty_slot_are_rejected() {
 
     let extended_after_empty = [data(), empty_slot(), empty_slot(), empty_slot()];
     assert!(is_rejected(&sparse_member(extended_after_empty, 1)).await);
+}
+
+#[cfg_attr(feature = "runtime-smol", macro_rules_attribute::apply(smol_macros::test!))]
+#[cfg_attr(feature = "runtime-tokio", tokio::test)]
+async fn sparse_limits_apply_per_member_across_pending_reads() {
+    // Four map entries in the main header and two in the continuation.
+    let mut tar = tar!("sparse.tar")[2048..6144].repeat(2);
+    tar.extend(repeat_n(0, BLOCK * 2));
+    let reader = PendingReader {
+        data: &tar,
+        is_pending: false,
+    };
+    let archive = ArchiveBuilder::new(reader)
+        .set_max_physical_entries(2)
+        .set_max_sparse_entries(6)
+        .set_max_sparse_continuation_blocks(1)
+        .build();
+    let mut entries = t!(archive.entries());
+    for _ in 0..2 {
+        // Drop the next future on every Pending, including mid-continuation.
+        let entry = poll_fn(|cx| pin!(entries.next()).poll(cx)).await;
+        assert_eq!(t!(entry.unwrap()).path_bytes().as_ref(), b"sparse_ext.txt");
+    }
+    assert!(entries.next().await.is_none());
+
+    for limit in [0, 3, 5] {
+        let archive = ArchiveBuilder::new(&tar[..])
+            .set_max_sparse_entries(limit)
+            .build();
+        let mut entries = t!(archive.entries());
+        assert!(entries.next().await.unwrap().is_err());
+        assert!(entries.next().await.is_none());
+    }
+}
+
+#[cfg_attr(feature = "runtime-smol", macro_rules_attribute::apply(smol_macros::test!))]
+#[cfg_attr(feature = "runtime-tokio", tokio::test)]
+async fn sparse_limits_stop_before_the_next_block() {
+    let tar = &tar!("sparse.tar")[2048..6144];
+    for archive in [
+        ArchiveBuilder::new(tar).set_max_sparse_entries(3),
+        ArchiveBuilder::new(tar).set_max_sparse_continuation_blocks(0),
+        ArchiveBuilder::new(tar)
+            .set_max_gnu_sparse_map_size(511)
+            .set_max_sparse_continuation_blocks(1),
+    ] {
+        let archive = archive.build();
+        let mut entries = t!(archive.clone().entries());
+        assert!(entries.next().await.unwrap().is_err());
+        drop(entries);
+        assert_eq!(archive.into_inner().unwrap().len(), tar.len() - BLOCK);
+    }
 }
 
 #[cfg_attr(feature = "runtime-smol", macro_rules_attribute::apply(smol_macros::test!))]
@@ -2231,6 +2300,64 @@ async fn pax_global_headers_over_their_total_limit_are_rejected() {
     assert!(read_with(ArchiveBuilder::new(&over[..])).await.is_err());
     let unlimited = ArchiveBuilder::new(&over[..]).set_max_global_pax_extensions_size(u64::MAX);
     assert_eq!(t!(read_with(unlimited).await), 6);
+}
+
+#[cfg_attr(feature = "runtime-smol", macro_rules_attribute::apply(smol_macros::test!))]
+#[cfg_attr(feature = "runtime-tokio", tokio::test)]
+async fn total_extension_limit_includes_pax_and_gnu_bodies_without_padding() {
+    let records = pax_record("comment", "note");
+    let mut tar = Vec::new();
+    push_pax_global(&mut tar, &records);
+    push_pax(&mut tar, &records);
+    push_file(&mut tar, "a", b"data");
+    push_gnu_long(&mut tar, b'L', "name");
+    push_gnu_long(&mut tar, b'K', "link");
+    push_member(&mut tar, EntryType::Symlink);
+    let total = 2 * records.len() as u64 + 10; // Both GNU names include a NUL.
+    let limited = |bytes| ArchiveBuilder::new(&tar[..]).set_max_total_extension_size(bytes);
+    assert_eq!(t!(read_with(limited(total)).await), 3);
+
+    let archive = limited(total - 1).build();
+    let mut entries = t!(archive.clone().entries());
+    t!(entries.next().await.unwrap());
+    t!(entries.next().await.unwrap());
+    assert!(entries.next().await.unwrap().is_err());
+    assert!(entries.next().await.is_none());
+    drop(entries);
+    assert_eq!(archive.into_inner().unwrap().len(), tar.len() - 9 * BLOCK);
+
+    let mut raw = t!(limited(total - 1).build().entries_raw());
+    for _ in 0..4 {
+        t!(raw.next().await.unwrap());
+    }
+    assert!(raw.next().await.unwrap().is_err());
+    assert!(raw.next().await.is_none());
+
+    let mut empty = Vec::new();
+    push_pax_global(&mut empty, &[]);
+    let no_extensions = ArchiveBuilder::new(&empty[..]).set_max_total_extension_size(0);
+    assert!(read_with(no_extensions).await.is_err());
+}
+
+#[cfg_attr(feature = "runtime-smol", macro_rules_attribute::apply(smol_macros::test!))]
+#[cfg_attr(feature = "runtime-tokio", tokio::test)]
+async fn physical_entry_limit_counts_hidden_headers_and_skips_zero_blocks() {
+    let mut tar = vec![0; BLOCK];
+    push_pax(&mut tar, &pax_record("comment", "note"));
+    push_file(&mut tar, "a", b"body");
+    tar.extend(repeat_n(0, BLOCK * 2));
+    let limited = |count| {
+        ArchiveBuilder::new(&tar[..])
+            .set_ignore_zeros(true)
+            .set_max_physical_entries(count)
+    };
+    assert_eq!(t!(read_with(limited(2)).await), 1);
+    assert!(read_with(limited(1)).await.is_err());
+    let mut raw = t!(limited(1).build().entries_raw());
+    t!(raw.next().await.unwrap());
+    assert!(raw.next().await.unwrap().is_err());
+    assert!(raw.next().await.is_none());
+    assert!(read_with(limited(0)).await.is_err());
 }
 
 #[cfg_attr(feature = "runtime-smol", macro_rules_attribute::apply(smol_macros::test!))]

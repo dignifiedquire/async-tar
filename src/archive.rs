@@ -2,7 +2,7 @@
 use std::mem::MaybeUninit;
 use std::{
     collections::VecDeque,
-    iter, mem,
+    mem,
     path::{Path, PathBuf},
     pin::Pin,
     str,
@@ -72,7 +72,11 @@ pub(crate) struct ArchiveInner<R: Read + Unpin> {
     max_pax_extension_size: u64,
     max_global_pax_extensions_size: u64,
     max_gnu_extension_size: u64,
-    max_gnu_sparse_map_size: u64,
+    max_sparse_continuation_blocks: u64,
+    max_sparse_entries: u64,
+    max_total_extension_size: u64,
+    total_extension_size: u64,
+    remaining_physical_entries: u64,
     global_pax_extensions_size: u64,
     obj: R,
 }
@@ -90,6 +94,10 @@ pub struct ArchiveBuilder<R: Read + Unpin> {
     max_global_pax_extensions_size: u64,
     max_gnu_extension_size: u64,
     max_gnu_sparse_map_size: u64,
+    max_sparse_continuation_blocks: u64,
+    max_sparse_entries: u64,
+    max_total_extension_size: u64,
+    max_physical_entries: u64,
 }
 
 impl<R: Read + Unpin> ArchiveBuilder<R> {
@@ -105,6 +113,10 @@ impl<R: Read + Unpin> ArchiveBuilder<R> {
             max_global_pax_extensions_size: 1024 * 1024,
             max_gnu_extension_size: 128 * 1024,
             max_gnu_sparse_map_size: 1024 * 1024,
+            max_sparse_continuation_blocks: u64::MAX,
+            max_sparse_entries: u64::MAX,
+            max_total_extension_size: u64::MAX,
+            max_physical_entries: u64::MAX,
             obj,
         }
     }
@@ -183,11 +195,48 @@ impl<R: Read + Unpin> ArchiveBuilder<R> {
         self
     }
 
+    /// Limits the combined body bytes of local and global pax headers and
+    /// GNU long names and links, excluding padding. Checked before reading
+    /// each body, including in [`Archive::entries_raw`]. Zero rejects these
+    /// headers even when their bodies are empty. Unlimited by default.
+    pub fn set_max_total_extension_size(mut self, size: u64) -> Self {
+        self.max_total_extension_size = size;
+        self
+    }
+
+    /// Limits the number of physical entry headers in the archive.
+    ///
+    /// Counts extension headers even when [`Archive::entries`] folds them into
+    /// a member. Zero blocks and GNU sparse continuation blocks do not count.
+    /// Also applies to [`Archive::entries_raw`]. Unlimited by default.
+    pub fn set_max_physical_entries(mut self, count: u64) -> Self {
+        self.max_physical_entries = count;
+        self
+    }
+
     /// Sets the largest GNU sparse map read, in bytes of its extension headers.
     ///
     /// The default is 1 MiB.
     pub fn set_max_gnu_sparse_map_size(mut self, size: u64) -> Self {
         self.max_gnu_sparse_map_size = size;
+        self
+    }
+
+    /// Limits the nonempty map entries in each GNU sparse file, counting
+    /// the main header and all continuation blocks. Unlimited by default.
+    /// [`Archive::entries_raw`] does not interpret sparse maps.
+    pub fn set_max_sparse_entries(mut self, count: u64) -> Self {
+        self.max_sparse_entries = count;
+        self
+    }
+
+    /// Limits the 512-byte continuation blocks read for each GNU sparse file.
+    ///
+    /// The stricter of this limit and [`Self::set_max_gnu_sparse_map_size`]
+    /// applies before each read. By default only the byte limit applies.
+    /// [`Archive::entries_raw`] does not interpret sparse maps.
+    pub fn set_max_sparse_continuation_blocks(mut self, count: u64) -> Self {
+        self.max_sparse_continuation_blocks = count;
         self
     }
 
@@ -203,6 +252,10 @@ impl<R: Read + Unpin> ArchiveBuilder<R> {
             max_global_pax_extensions_size,
             max_gnu_extension_size,
             max_gnu_sparse_map_size,
+            max_sparse_continuation_blocks,
+            max_sparse_entries,
+            max_total_extension_size,
+            max_physical_entries,
             obj,
         } = self;
 
@@ -216,7 +269,12 @@ impl<R: Read + Unpin> ArchiveBuilder<R> {
                 max_pax_extension_size,
                 max_global_pax_extensions_size,
                 max_gnu_extension_size,
-                max_gnu_sparse_map_size,
+                max_sparse_continuation_blocks: max_sparse_continuation_blocks
+                    .min(max_gnu_sparse_map_size / 512),
+                max_sparse_entries,
+                max_total_extension_size,
+                total_extension_size: 0,
+                remaining_physical_entries: max_physical_entries,
                 global_pax_extensions_size: 0,
                 obj,
                 pos: 0,
@@ -936,6 +994,18 @@ fn poll_next_raw<R: Read + Unpin>(
     {
         let mut guard = archive.lock()?;
         let inner = &mut *guard;
+        inner.remaining_physical_entries = inner
+            .remaining_physical_entries
+            .checked_sub(1)
+            .ok_or_else(|| other("too many physical entries in the archive"))?;
+        if is_extension_header {
+            let limit = inner.max_total_extension_size;
+            inner.total_extension_size = inner
+                .total_extension_size
+                .checked_add(size)
+                .filter(|&total| limit != 0 && total <= limit)
+                .ok_or_else(|| other("archive extensions over their total size limit"))?;
+        }
         let is_gnu_extension = entry_type.is_gnu_longname() || entry_type.is_gnu_longlink();
         if is_gnu_extension && size > inner.max_gnu_extension_size {
             return Poll::Ready(Some(Err(other(
@@ -1016,6 +1086,17 @@ fn poll_parse_sparse_header<R: Read + Unpin>(
         return Poll::Ready(Err(other("sparse entry type listed but not GNU header")));
     };
 
+    let (max_entries, max_blocks) = {
+        let inner = archive.lock()?;
+        (
+            inner.max_sparse_entries,
+            inner.max_sparse_continuation_blocks,
+        )
+    };
+    if ext_headers.is_empty() && current_ext.is_none() {
+        check_sparse_slots(&gnu.sparse, gnu.is_extended(), max_entries)?;
+    }
+
     // Sparse files are represented internally as a list of blocks that are
     // read. Blocks are either a bunch of 0's or they're data from the
     // underlying archive.
@@ -1042,8 +1123,7 @@ fn poll_parse_sparse_header<R: Read + Unpin>(
         .last()
         .map_or_else(|| gnu.is_extended(), |ext| ext.is_extended())
     {
-        let max_map_size = archive.lock()?.max_gnu_sparse_map_size;
-        if (ext_headers.len() as u64 + 1).saturating_mul(512) > max_map_size {
+        if ext_headers.len() as u64 >= max_blocks {
             return Poll::Ready(Err(other("a GNU sparse map over its size limit")));
         }
         if current_ext.is_none() {
@@ -1060,30 +1140,14 @@ fn poll_parse_sparse_header<R: Read + Unpin>(
             Ok(false) => return Poll::Ready(Err(other("failed to read extension"))),
             Err(err) => return Poll::Ready(Err(err)),
         }
+        // Every preceding block had to be full to allow a continuation.
+        let used = gnu.sparse.len() + ext_headers.len() * ext.sparse.len();
+        check_sparse_slots(&ext.sparse, ext.is_extended(), max_entries - used as u64)?;
         *next += 512;
         ext_headers.extend(current_ext.take());
     }
     let ext_headers = mem::take(ext_headers);
     entry.data.clear();
-
-    // The map ends at its first empty slot, so no slot after it may be set.
-    let maps = iter::once((&gnu.sparse[..], gnu.is_extended())).chain(
-        ext_headers
-            .iter()
-            .map(|ext| (&ext.sparse[..], ext.is_extended())),
-    );
-    let mut is_ended = false;
-    for (slots, is_extended) in maps {
-        for slot in slots {
-            if !slot.is_empty() && is_ended {
-                return Poll::Ready(Err(other("a GNU sparse map entry after an empty slot")));
-            }
-            is_ended |= slot.is_empty();
-        }
-        if is_ended && is_extended {
-            return Poll::Ready(Err(other("a GNU sparse map extended after an empty slot")));
-        }
-    }
 
     let mut cur = 0;
     let mut remaining = entry.size;
@@ -1144,6 +1208,24 @@ fn poll_parse_sparse_header<R: Read + Unpin>(
     }
 
     Poll::Ready(Ok(()))
+}
+
+// Only the last block of a sparse map may have empty slots, all at the end.
+fn check_sparse_slots(slots: &[GnuSparseHeader], extended: bool, remaining: u64) -> io::Result<()> {
+    let mut ended = false;
+    for (index, slot) in slots.iter().enumerate() {
+        if slot.is_empty() {
+            ended = true;
+        } else if ended {
+            return Err(other("a GNU sparse map entry after an empty slot"));
+        } else if index as u64 >= remaining {
+            return Err(other("too many entries in a GNU sparse map"));
+        }
+    }
+    if ended && extended {
+        return Err(other("a GNU sparse map extended after an empty slot"));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "runtime-smol")]
