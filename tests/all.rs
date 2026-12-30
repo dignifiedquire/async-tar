@@ -998,8 +998,10 @@ async fn encoded_long_name_has_trailing_nul() {
     let a = Archive::new(&contents[..]);
 
     let mut e = t!(t!(a.entries_raw()).next().await.unwrap());
+    assert_eq!(e.size(), t!(e.header().entry_size()));
     let mut name = Vec::new();
     t!(e.read_to_end(&mut name).await);
+    assert_eq!(e.size(), name.len() as u64);
     assert_eq!(name[name.len() - 1], 0);
 
     let header_name = &e.header().as_gnu().unwrap().name;
@@ -1030,7 +1032,9 @@ async fn reading_sparse() {
     let mut a = t!(entries.next().await.unwrap());
     let mut s = Vec::new();
     assert_eq!(&*a.header().path_bytes(), b"sparse_ext.txt");
+    assert!(a.size() > t!(a.header().entry_size()));
     t!(a.read_to_end(&mut s).await);
+    assert_eq!(a.size(), s.len() as u64);
     assert!(s[..0x1000].iter().all(|x| *x == 0));
     assert_eq!(&s[0x1000..0x1000 + 5], b"text\n");
     assert!(s[0x1000 + 5..0x3000].iter().all(|x| *x == 0));
@@ -1434,12 +1438,16 @@ async fn pax_size_does_not_leak_to_subsequent_entry() {
 
     let mut e1 = t!(entries.next().await.unwrap());
     assert_eq!(&*e1.path_bytes(), b"first.txt");
+    assert_eq!(t!(e1.header().size()), 0);
+    assert_eq!(e1.size(), first_body.len() as u64);
     let mut b1 = Vec::new();
     t!(e1.read_to_end(&mut b1).await);
+    assert_eq!(e1.size(), first_body.len() as u64);
     assert_eq!(b1, first_body, "first file read incorrectly");
 
     let mut e2 = t!(entries.next().await.unwrap());
     assert_eq!(&*e2.path_bytes(), b"second.txt");
+    assert_eq!(e2.size(), second_body.len() as u64);
     let mut b2 = Vec::new();
     t!(e2.read_to_end(&mut b2).await);
     // If the buffered PAX size leaked, this is truncated to first_body.len().
